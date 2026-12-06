@@ -146,6 +146,18 @@ bundled.
   battery query `0x30`, reply layout. Only protocol facts from its
   `PROTOCOL.md` were used; no source code from this GPL project is included.
   <https://github.com/NB-Group/g5moused>
+- **yjx-sdk-mouse** (public npm WebHID SDK by 永佳新) — newer 64-byte
+  report-ID `0xF0` framing for YJX-CHIP receivers (Attack Shark V3 Pro /
+  AJAZZ AJ-series): `F0 30 01 ...` battery query, frame checksum and reply
+  offsets. Only protocol facts from its public type declarations and
+  documentation were used; no source code was copied.
+  <https://www.npmjs.com/package/yjx-sdk-mouse>
+- **wushuai0802/myfinder-device-battery** (AGPL-3.0) — AULA MINI 60 HE PRO
+  `0C45:FEFE` / FF60:0061 33-byte status page (`AA 10 18 00` query,
+  `55 10 18 00` reply, level at payload byte 25) and the idle-sleep /
+  ALWAYS_POLL behavior. Only protocol facts were used; no source code from
+  this AGPL project is included.
+  <https://github.com/wushuai0802/myfinder-device-battery>
 - **FerrisPulse issues #76 / #75 / #107 / #63 / #106** (GPL-3.0) — Rapoo
   VT/MT, AULA SC580 / EWEADN H2, LEOBOG GM5 Pro / EWEADN X23 Pro and
   Jingzao JZ M5 battery framing. Only protocol facts were used; no source
