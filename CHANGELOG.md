@@ -7,6 +7,35 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.9] - 2026-12-06
+
+### Added
+
+- AULA MINI 60 HE PRO 2.4G keyboard (`0C45:FEFE`, product
+  `MINI 60 HE PRO Dongle`): 33-byte unnumbered FF60:0061 status page,
+  request `00 AA 10 18 00 ...`, reply `55 10 18 00 ...` with the level at
+  payload byte 25. A pending interrupt read is kept for about a second
+  before the query because the dongle otherwise stops answering after
+  roughly a minute idle. Hardware-verified at 69%.
+
+### Fixed
+
+- YJX-CHIP receivers now read the newer 64-byte report-ID `0xF0` framing
+  used by the Attack Shark V3 Pro and AJAZZ AJ-series, not just the older
+  65-byte unnumbered frame. Battery is command `0x30` with device type `0x01`
+  (`F0 30 01 00 ...`); after the report ID, payload byte 7 is the percentage
+  and byte 8 is the USB-power flag.
+- The receiver keeps a real product name such as `V3Pro 2.4G` instead of
+  replacing it with the generic `2.4G 无线鼠标` label.
+- The probe still falls back to the original 65-byte frame for AULA SC311,
+  EWEADN G5 and other older units.
+
+### Verified
+
+- Attack Shark V3 Pro on `A8A5:2255` now reports 100% (`V3Pro 2.4G=100%/Current`).
+- AULA MINI 60 HE PRO on `0C45:FEFE` now reports 69%
+  (`AULA MINI 60 HE PRO=69%/Current`).
+
 ## [1.1.8] - 2026-12-03
 
 ### Added
@@ -275,6 +304,7 @@ First public release.
   implemented with layered translucency, ambient gradients, and highlights.
 - The executable is unsigned, so Windows SmartScreen may warn on first launch.
 
+[1.1.9]: https://github.com/703488625/xingmai/releases/tag/v1.1.9
 [1.1.8]: https://github.com/703488625/xingmai/releases/tag/v1.1.8
 [1.1.7]: https://github.com/703488625/xingmai/releases/tag/v1.1.7
 [1.1.6]: https://github.com/703488625/xingmai/releases/tag/v1.1.6

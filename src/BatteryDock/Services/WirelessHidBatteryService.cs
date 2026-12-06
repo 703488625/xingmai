@@ -23,8 +23,9 @@ internal sealed class WirelessHidBatteryService
             // Rapoo VT / MT receivers, AULA SC580 / EWEADN H2, LEOBOG GM5 Pro,
             // Jingzao JZ M5.
             0x24AE, 0x089D, 0x04F3, 0x362D,
-            // Flydigi controllers and HyperX Cloud Flight headsets.
-            0x37D7, 0x0951
+            // Flydigi controllers, HyperX Cloud Flight headsets, and the
+            // AULA MINI 60 HE PRO keyboard receiver (Sonix, exact name check).
+            0x37D7, 0x0951, 0x0C45
         };
     private static readonly int[] RazerTransactionIds = { 0x1F, 0x9F, 0x3F, 0xFF };
     private static int _atkRequestCode;
@@ -197,12 +198,19 @@ internal sealed class WirelessHidBatteryService
                                   GetUsageId(device) == 0x0001);
         var isHyperX = group.VendorId == 0x0951 &&
                        group.ProductId is 0x16C4 or 0x1723;
+        // 0x0C45 is Sonix and is used by several vendors. Only the exact
+        // MINI 60 HE PRO receiver product string and PID are safe to probe.
+        var isAulaMini60 = group.VendorId == 0x0C45 &&
+                           group.ProductId == 0xFEFE &&
+                           group.Name.Trim().Equals(
+                               "MINI 60 HE PRO Dongle", StringComparison.OrdinalIgnoreCase);
 
         // 0x04F3 is Elan (internal touchpads share it) and 0x24AE is a whole
         // Rapoo range; only probe the exact models whose protocol is known.
         if (group.VendorId == 0x04F3 && !isLeobogGm5) return null;
         if (group.VendorId == 0x089D && !isAulaSc580) return null;
         if (group.VendorId == 0x24AE && !isRapoo) return null;
+        if (group.VendorId == 0x0C45 && !isAulaMini60) return null;
 
         // The G3 family uses a different protocol; do not feed it the L7
         // mouse commands or classify it as a supported mouse.
@@ -267,6 +275,12 @@ internal sealed class WirelessHidBatteryService
             kind = DeviceKind.Gamepad;
             battery = TryReadBetop(group, cancellationToken);
             if (battery == null) unavailableReason = "北通接收器暂未响应电量查询，按一下手柄后重试";
+        }
+        else if (isAulaMini60)
+        {
+            kind = DeviceKind.Keyboard;
+            battery = TryReadAulaMini60(group, cancellationToken);
+            if (battery == null) unavailableReason = "AULA 键盘暂未响应电量查询，按一下键盘后重试";
         }
         else if (isYjxReceiver)
         {
@@ -430,6 +444,10 @@ internal sealed class WirelessHidBatteryService
         else if (isBetop && string.IsNullOrWhiteSpace(displayName))
         {
             displayName = "BETOP 手柄";
+        }
+        else if (isAulaMini60)
+        {
+            displayName = "AULA MINI 60 HE PRO";
         }
         else if (isYjxReceiver &&
                  (string.IsNullOrWhiteSpace(displayName) ||
@@ -1512,39 +1530,40 @@ internal sealed class WirelessHidBatteryService
     }
 
     /// <summary>
-    /// YJX-CHIP 2.4G receivers (A8A5 / A8A4) expose a 65-byte vendor command
-    /// channel on usage page 0xFF01 (usage 0x0010). The read frame is
-    /// 00 55 30 A5 0B 00 01 01 01, and command 0x30 returns battery state:
-    /// reply AA 30 A5 ... with the level at index 9 and a non-zero USB-power
-    /// flag at index 10. The layout is documented publicly by the
-    /// g5moused project for the EWEADN G5 that uses the same chip; only the
-    /// protocol facts are used here. AULA SC311 uses the same receiver.
+    /// AULA MINI 60 HE PRO (0C45:FEFE, product "MINI 60 HE PRO Dongle") uses
+    /// the Sonix-style FF60:0061 collection on interface 3: unnumbered
+    /// 33-byte reports (32-byte payload). Request `00 AA 10 18 00 ...` reads
+    /// the status page; the reply starts `55 10 18 00` and carries the level
+    /// at payload offset 25. Use only the single 0x10 query and the 33-byte
+    /// MI_03 collection (not the 65-byte MI_04 FF59 one). A 0% all-zero
+    /// sleep frame is ignored. Protocol facts from the documented AULA
+    /// provider in wushuai0802/myfinder-device-battery; no code copied.
     /// </summary>
-    private static BatteryProbeResult? TryReadYjxMouse(
+    private static BatteryProbeResult? TryReadAulaMini60(
         HidGroup group, CancellationToken cancellationToken)
     {
         foreach (var device in group.Devices.Where(device =>
-                     GetUsagePage(device) == 0xFF01 &&
-                     SafeReportLength(device, Reports.Input) >= 65 &&
-                     SafeReportLength(device, Reports.Output) >= 65))
+                     GetUsagePage(device) == 0xFF60 &&
+                     GetUsageId(device) == 0x0061 &&
+                     SafeReportLength(device, Reports.Input) == 33 &&
+                     SafeReportLength(device, Reports.Output) == 33))
         {
-            var inputLength = SafeReportLength(device, Reports.Input);
             using var hid = new HidNativeDevice(device.DevicePath);
-
             for (var attempt = 0; attempt < 2; attempt++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                DrainInput(hid, inputLength, cancellationToken);
+                DrainInput(hid, 33, cancellationToken);
+                // This dongle stops answering after ~1 minute idle unless the
+                // interrupt IN pipe stays open (Linux needs HID_QUIRK_ALWAYS_POLL).
+                // Keep a read pending for a second before writing the query.
+                WakeAulaMini60Link(hid, cancellationToken);
 
-                var request = new byte[65];
+                var request = new byte[33];
                 request[0] = 0x00; // report id
-                request[1] = 0x55;
-                request[2] = 0x30; // battery query
-                request[3] = 0xA5;
-                request[4] = 0x0B;
-                request[6] = 0x01;
-                request[7] = 0x01;
-                request[8] = 0x01;
+                request[1] = 0xAA;
+                request[2] = 0x10; // command group
+                request[3] = 0x18; // status page
+                request[4] = 0x00;
                 if (!hid.WriteAsync(request, cancellationToken).GetAwaiter().GetResult())
                 {
                     break;
@@ -1554,28 +1573,26 @@ internal sealed class WirelessHidBatteryService
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     var response = hid.ReadAsync(
-                            inputLength,
+                            33,
                             attempt == 0 ? TimeSpan.FromMilliseconds(500) : TimeSpan.FromMilliseconds(250),
                             cancellationToken)
                         .GetAwaiter().GetResult();
-                    if (!TryParseYjxBattery(response, out var percent, out var charging))
+                    if (!TryParseAulaMini60Battery(response, out var percent))
                     {
                         continue;
                     }
 
-                    var full = charging && percent >= 100;
                     var stableId = string.IsNullOrWhiteSpace(group.Serial)
-                        ? $"yjx:{group.ProductId:X4}:{NormalizeName(group.Name)}"
-                        : $"yjx:{group.Serial}";
-                    Logger.Info($"2.4G：YJX {group.Name} = {percent}%" +
-                                $"{(full ? "（已充满）" : charging ? "（充电中）" : string.Empty)}");
+                        ? "aula:mini60:FEFE"
+                        : $"aula:mini60:{group.Serial}";
+                    Logger.Info($"2.4G：AULA MINI 60 HE PRO = {percent}%");
                     return new BatteryProbeResult(
                         percent,
-                        charging,
-                        full,
-                        group.VendorId == 0xA8A4 ? DeviceTransport.Usb : DeviceTransport.Wireless24G,
+                        false,
+                        false,
+                        DeviceTransport.Wireless24G,
                         stableId,
-                        "2.4G 无线鼠标");
+                        "AULA MINI 60 HE PRO");
                 }
 
                 Thread.Sleep(150);
@@ -1583,6 +1600,227 @@ internal sealed class WirelessHidBatteryService
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// Keeps the interrupt IN pipe pending for about a second. Without this
+    /// the MINI 60 HE PRO dongle stays silent after roughly a minute of idle
+    /// and only a replug revives it; a pending read is the Windows equivalent
+    /// of the Linux ALWAYS_POLL quirk. Frames read during the wake-up are
+    /// intentionally discarded; the caller sends the status query afterwards.
+    /// </summary>
+    private static void WakeAulaMini60Link(
+        HidNativeDevice hid, CancellationToken cancellationToken)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(1);
+        while (DateTime.UtcNow < deadline)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            hid.ReadAsync(33, TimeSpan.FromMilliseconds(400), cancellationToken)
+                .GetAwaiter().GetResult();
+        }
+    }
+
+    private static bool TryParseAulaMini60Battery(byte[]? response, out int percent)
+    {
+        percent = 0;
+        if (response == null) return false;
+
+        int offset;
+        if (response.Length >= 4 &&
+            response[0] == 0x55 && response[1] == 0x10 &&
+            response[2] == 0x18 && response[3] == 0x00)
+        {
+            offset = 0;
+        }
+        else if (response.Length >= 5 &&
+                 response[1] == 0x55 && response[2] == 0x10 &&
+                 response[3] == 0x18 && response[4] == 0x00)
+        {
+            offset = 1;
+        }
+        else
+        {
+            return false;
+        }
+
+        // Payload byte 25 is the level. 0 is the all-zero sleep frame.
+        if (response.Length < offset + 26) return false;
+        var level = response[offset + 25];
+        if (level < 1 || level > 100) return false;
+
+        percent = level;
+        return true;
+    }
+
+    /// <summary>
+    /// YJX-CHIP 2.4G receivers (A8A5 / A8A4) come in two command framings.
+    ///
+    /// Older units (AULA SC311, EWEADN G5) expose a 65-byte unnumbered
+    /// report on usage page 0xFF01: the read frame is
+    /// 00 55 30 A5 0B 00 01 01 01, and the reply is AA 30 A5 ... with the
+    /// level at index 9 and a non-zero USB-power flag at index 10.
+    ///
+    /// Newer units (Attack Shark V3 Pro, AJAZZ AJ-series) expose a 64-byte
+    /// numbered report with report ID 0xF0. The frame layout is
+    /// F0 | CMD | Mouse/KB | CS | LEN | ADDR_L | ADDR_H | Frame | DATA...
+    /// Battery is command 0x30 with device type 0x01; CS is the low byte of
+    /// the sum of bytes 4..63 (zero for this query). The reply echoes
+    /// 0x30, and after the report ID the level is at payload index 7 with
+    /// the USB-power flag at index 8. The layout is documented by the
+    /// public yjx-sdk-mouse WebHID package; only the protocol facts are used.
+    /// </summary>
+    private static BatteryProbeResult? TryReadYjxMouse(
+        HidGroup group, CancellationToken cancellationToken)
+    {
+        foreach (var device in group.Devices.Where(device =>
+                     GetUsagePage(device) == 0xFF01 &&
+                     SafeReportLength(device, Reports.Input) >= 64 &&
+                     SafeReportLength(device, Reports.Output) >= 64))
+        {
+            var inputLength = SafeReportLength(device, Reports.Input);
+            var outputLength = SafeReportLength(device, Reports.Output);
+            using var hid = new HidNativeDevice(device.DevicePath);
+
+            // Newer 64-byte numbered framing: F0 30 01 00 ...
+            if (outputLength == 64)
+            {
+                var request = new byte[64];
+                request[0] = 0xF0; // report id
+                request[1] = 0x30; // battery + USB status
+                request[2] = 0x01; // mouse
+                request[3] = 0x00; // CS: sum of bytes 4..63 is zero here
+                var result = TryYjxQuery(
+                    hid, group, inputLength, request, parseSdkFrame: true, cancellationToken);
+                if (result != null) return result;
+            }
+
+            // Original 65-byte unnumbered framing.
+            if (outputLength >= 65 && inputLength >= 65)
+            {
+                var request = new byte[65];
+                request[0] = 0x00; // report id
+                request[1] = 0x55;
+                request[2] = 0x30; // battery query
+                request[3] = 0xA5;
+                request[4] = 0x0B;
+                request[6] = 0x01;
+                request[7] = 0x01;
+                request[8] = 0x01;
+                var result = TryYjxQuery(
+                    hid, group, inputLength, request, parseSdkFrame: false, cancellationToken);
+                if (result != null) return result;
+            }
+        }
+
+        return null;
+    }
+
+    private static BatteryProbeResult? TryYjxQuery(
+        HidNativeDevice hid,
+        HidGroup group,
+        int inputLength,
+        byte[] request,
+        bool parseSdkFrame,
+        CancellationToken cancellationToken)
+    {
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            DrainInput(hid, inputLength, cancellationToken);
+
+            if (!hid.WriteAsync(request, cancellationToken).GetAwaiter().GetResult())
+            {
+                return null;
+            }
+
+            for (var readAttempt = 0; readAttempt < 4; readAttempt++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var response = hid.ReadAsync(
+                        inputLength,
+                        attempt == 0 ? TimeSpan.FromMilliseconds(500) : TimeSpan.FromMilliseconds(250),
+                        cancellationToken)
+                    .GetAwaiter().GetResult();
+                int percent;
+                bool charging;
+                var parsed = parseSdkFrame
+                    ? TryParseYjxSdkBattery(response, out percent, out charging)
+                    : TryParseYjxBattery(response, out percent, out charging);
+                if (!parsed)
+                {
+                    continue;
+                }
+
+                var full = charging && percent >= 100;
+                var stableId = string.IsNullOrWhiteSpace(group.Serial)
+                    ? $"yjx:{group.ProductId:X4}:{NormalizeName(group.Name)}"
+                    : $"yjx:{group.Serial}";
+                // Keep a real product string ("V3Pro 2.4G", "AULA SC311");
+                // only shared receiver names fall back to a generic label.
+                var displayName = string.IsNullOrWhiteSpace(group.Name)
+                    ? "2.4G 无线鼠标"
+                    : group.Name.Trim();
+                if (displayName.Contains("RECEIVER", StringComparison.OrdinalIgnoreCase))
+                {
+                    displayName = "2.4G 无线鼠标";
+                }
+                Logger.Info($"2.4G：YJX {group.Name} = {percent}%" +
+                            $"{(full ? "（已充满）" : charging ? "（充电中）" : string.Empty)}");
+                return new BatteryProbeResult(
+                    percent,
+                    charging,
+                    full,
+                    group.VendorId == 0xA8A4 ? DeviceTransport.Usb : DeviceTransport.Wireless24G,
+                    stableId,
+                    displayName);
+            }
+
+            Thread.Sleep(150);
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Newer YJX SDK reply: F0 30 01 00 00 00 00 00 &lt;level&gt; &lt;usb&gt; ...
+    /// The level is payload index 7 (raw index 8) and the USB-power flag is
+    /// payload index 8 (raw index 9). A 0xFA advertisement can also carry
+    /// 0xD0 followed by the level.
+    /// </summary>
+    private static bool TryParseYjxSdkBattery(
+        byte[]? response, out int percent, out bool charging)
+    {
+        percent = 0;
+        charging = false;
+        if (response == null || response.Length < 9) return false;
+
+        var offset = response[0] == 0xF0 ? 1 : 0;
+        if (response.Length < offset + 9) return false;
+
+        if (response[offset] == 0x30 && response[offset + 1] == 0x01)
+        {
+            var level = response[offset + 7];
+            if (level > 100) return false;
+            percent = level;
+            charging = response[offset + 8] != 0;
+            return true;
+        }
+
+        // Unsolicited 0xFA status frames use ... D0 <level> ...
+        if (response[offset] == 0xFA)
+        {
+            for (var index = offset + 7; index < response.Length - 1; index++)
+            {
+                if (response[index] != 0xD0) continue;
+                var level = response[index + 1];
+                if (level > 100) continue;
+                percent = level;
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool TryParseYjxBattery(

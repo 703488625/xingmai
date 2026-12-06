@@ -541,15 +541,35 @@ function 0 返回：
 
 - 设备：`A8A5:2255`（原装 2.4G 接收器）、`A8A4:2255`（替换接收器 / 鼠标插线）
 - 芯片：YJX-CHIP，接收器名称通常只显示 “USB Receiver”；同一 ID 被多个品牌使用
-  - 本机实测：狼蛛 AULA SC311
-  - 同芯片的其他已知型号：EWEADN G5 / H2 等
-- 厂商命令通道：interface 2，usage page `0xFF01`、usage `0x0010`，65 字节中断 IN/OUT，report id `0x00`
-- 查询帧：`00 55 30 A5 0B 00 01 01 01` + 0 填充到 65 字节
-- 回包：`00 AA 30 A5 0B ...`，byte 9 低 7 位为电量，bit 7 为充电标志
-- 界面显示统一的“2.4G 无线鼠标”，不根据 VID/PID 猜品牌
-- 协议事实来自公开的 g5moused `PROTOCOL.md`（GPL-2.0），未复制其代码
-- 回包 byte 10 非零表示正在 USB 供电 / 充电；不要把电量字节的 bit 7 当充电标志（100% 时 bit 7 同样为 1）
+  - 本机实测：狼蛛 AULA SC311（65 字节旧帧）、攻击鲨 V3 Pro（64 字节新帧）
+  - 同芯片的其他已知型号：EWEADN G5 / H2、AJAZZ AJ139 等
+- 厂商命令通道：interface 2，usage page `0xFF01`、usage `0x0010`
+- 旧固件：65 字节无编号报告，report id `0x00`
+  - 查询帧：`00 55 30 A5 0B 00 01 01 01` + 0 填充到 65 字节
+  - 回包：`00 AA 30 A5 0B ...`，byte 9 为电量，byte 10 非零表示 USB 供电 / 充电
+- 新固件（V3 Pro / AJ 系列）：64 字节报告，report id `0xF0`
+  - 帧格式：`F0 | CMD | Mouse/KB | CS | LEN | ADDR_L | ADDR_H | Frame | DATA...`
+  - 电量查询：`F0 30 01 00 00 00 00 00 00` + 0 填充到 64 字节；`CS` 为 byte 4–63 之和的低字节（本查询为 0）
+  - 回包：`F0 30 01 ...`，去掉 report id 后 payload byte 7 为电量、byte 8 非零表示 USB 供电
+  - 也接受 `0xFA` 主动上报中的 `D0 <level>` 电量帧
+- 界面优先保留真实产品名（如 “V3Pro 2.4G”）；只有共享接收器的 “USB Receiver” 名称才退化为“2.4G 无线鼠标”
+- 协议事实来自公开的 g5moused `PROTOCOL.md`（GPL-2.0）和 `yjx-sdk-mouse` WebHID 包说明，未复制其代码
 - 蓝牙模式：SC311 的 GATT 只有 `0x1812` HID 和 Freqchip OTA 服务 `02F00000-...-FE00`，没有 `0x180F` Battery Service，因此无法读取电量；这与 AJAZZ AJ139 等使用同芯片的型号一致
+
+## AULA MINI 60 HE PRO（0C45:FEFE）
+
+实现：`WirelessHidBatteryService.TryReadAulaMini60`。
+
+- 设备：`0C45:FEFE`，产品名必须精确匹配 `MINI 60 HE PRO Dongle`（忽略大小写）
+- 命令通道：interface 3，usage page `0xFF60`、usage `0x0061`，33 字节无编号 IN/OUT（report id `0x00`）
+- 不使用同级的 65 字节 `FF59:0061`（MI_04）集合
+- 查询帧：`00 AA 10 18 00` + 0 填充到 33 字节
+- 回包：`00 55 10 18 00 ...`；去掉 report id 后 payload byte 25 为电量（原始 byte 26）
+- 电量为 `0` 的全零帧表示键盘休眠 / 离线，不输出为 0%
+- 该接收器空闲约 1 分钟后会停止应答（Linux 内核需要 `HID_QUIRK_ALWAYS_POLL`）。查询前先保持约 1 秒的挂起读取，相当于 Windows 侧的持续轮询；否则只能重新插拔接收器恢复
+- 不声明充电状态；实测电量 69%
+
+状态：✅ 本机攻击鲨 V3 Pro 同机环境中实测 69%。
 
 ## ASUS ROG Omni
 
