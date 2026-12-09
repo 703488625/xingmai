@@ -130,6 +130,13 @@ bundled.
 - **FerrisPulse issue #37** — ROG Omni / Harpe Ace Mini raw-frame and offline
   response (`0xAAFF`) semantics, plus the wired `0x00` placeholder format.
   <https://github.com/Ferris-echo/FerrisPulse/issues/37>
+- **FerrisPulse #94 and G-Helper** (GPL-3.0) — ROG mouse direct/2.4G PID
+  coverage, Azoth / Azoth 96 HE keyboard `12 01` and Falchion `r[11]`
+  exception, Pelta / Delta II / Cetra headset `CC 12 07`/`CC 12 08`, and
+  Strix Go 2.4 voltage mapping. Only protocol facts were used; no source code
+  from these GPL projects is included.
+  <https://github.com/Ferris-echo/FerrisPulse/issues/94>
+  <https://github.com/seerge/g-helper>
 - **evren-oct/vigil-watt PR #58** — zero-access HID Feature handle idea for
   vendor collections that reject read/write access.
   <https://github.com/evren-oct/vigil-watt/pull/58>
@@ -140,6 +147,13 @@ bundled.
 - **zzxzzk115/mchose-control-linux** (MIT) — independent MCHOSE verification
   (A7 Pro) and desktop/CLI integration ideas.
   <https://github.com/zzxzzk115/mchose-control-linux>
+- **wushuai0802/myfinder-device-battery** and **OpenMouse mouse-protocol**
+  (AGPL-3.0) — MCHOSE A7 V3 / V7 V3 `0x4D` / `0x0900` read-only power frame,
+  XOR checksum, connection/charge offsets and the deferred-reply behavior.
+  Only protocol facts were used; no source code from these AGPL projects is
+  included.
+  <https://github.com/wushuai0802/myfinder-device-battery>
+  <https://github.com/OpenMouse-Project/mouse-protocol>
 - **NB-Group/g5moused** (GPL-2.0) — YJX-CHIP `A8A5:2255` receiver vendor
   command channel (documented on an EWEADN G5; the same chip is used by
   AULA SC311 and similar mice): 65-byte reports on usage page `0xFF01`,

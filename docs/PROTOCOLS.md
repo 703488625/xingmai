@@ -556,6 +556,16 @@ function 0 返回：
 - 协议事实来自公开的 g5moused `PROTOCOL.md`（GPL-2.0）和 `yjx-sdk-mouse` WebHID 包说明，未复制其代码
 - 蓝牙模式：SC311 的 GATT 只有 `0x1812` HID 和 Freqchip OTA 服务 `02F00000-...-FE00`，没有 `0x180F` Battery Service，因此无法读取电量；这与 AJAZZ AJ139 等使用同芯片的型号一致
 
+## Acer OCC202 / KM41-6W（248A:5B8F）
+
+实现：`WirelessHidBatteryService.ReadGroup` 中的 `isAcerOcc202` 分支。
+
+- 设备：`248A:5B8F`，XCTECH `Wireless Receiver`，宏碁 KM41-6W 键鼠套装的 2.4G 接收器
+- 接口：只有标准鼠标、键盘、多媒体、系统控制集合；没有厂商自定义 HID 集合，也没有 Feature Report
+- 已尝试 CompX/248A 常见的 Feature `0x0C` 查询、各接口被动监听、Windows PnP 电池属性，均无电量数据
+- 结论：2.4G 接收器不开放电量读取；界面显示“Acer OCC202”，并提示可切换到蓝牙模式
+- 蓝牙模式是否可用取决于鼠标固件是否实现标准 `0x180F` Battery Service，未在本机验证
+
 ## AULA MINI 60 HE PRO（0C45:FEFE）
 
 实现：`WirelessHidBatteryService.TryReadAulaMini60`。
@@ -571,28 +581,49 @@ function 0 返回：
 
 状态：✅ 本机攻击鲨 V3 Pro 同机环境中实测 69%。
 
-## ASUS ROG Omni
+## ASUS ROG（鼠标 / 键盘 / 耳机）
 
-实现：`WirelessHidBatteryService.TryReadRog`。
+实现：`WirelessHidBatteryService.TryReadRogDevice` 及其分支。
 
-- 接收器：`0B05:1ACE`
-- Report ID：`0x03`
-- 命令：`12 07`
-- 电量：响应 byte 5
-- 充电：响应 byte 10
-- 有线形态使用 `00` 占位前缀，偏移相同
-- 查询重试 3 次，校验报告 ID 和命令字，避免把休眠/键盘通道误认成鼠标
+### 鼠标
 
-状态：🧪 本机无 ROG 设备，未实机验证。
+- Omni 接收器 `0B05:1ACE`：`FF01`、64 字节、Report ID `03`
+- `12 07` 请求；电量 `r[5]`，充电 `r[10]`
+- 有线 / 直连 2.4G：65 字节、Report ID `00`，偏移相同
+- 已覆盖无线 PID：`1ACE`、`1A72`、`1A94`、`1960`、`1A68`、`1A1A`、`1979`、`1949`、`197F`
+- 已覆盖有线 PID：`1B63`、`1A70`、`1A92`、`195E`、`1A66`、`1A18`、`1977`、`1947`、`197D`
+- 校验报告 ID、`12 07` 回显、电量 0–100、充电 0/1；拒绝 `FF AA` 错误帧
+- Omni 键盘使用 `FF00` / Report ID `02`，不会走鼠标的 `12 07`
+
+### 键盘
+
+- `FF00`、`12 01`；Azoth 电量 `r[6]`，充电 `r[9]`
+- Falchion 例外：`r[6]` 是 0–10 格，真实电量在 `r[11]`
+- 覆盖：Azoth Omni `1ACE`(ID `02`/64)、Azoth USB `1A83`(ID `00`/65)、Azoth 96 HE 无线 `1AD0`(ID `02`/64)、Azoth 96 HE USB `1C10`(ID `00`/65)、Falchion USB `193C`、Falchion 无线 `193E`
+- 无响应时先发 `12 00` 就绪查询，再重试 `12 01`
+- Omni 键盘通过 `FF02:0001`、Report ID `01`、`01 A0 00` 读取配对 PID，用于区分 Azoth / Falchion；读不到时退回 `r[6]` / `r[11]` 启发式
+
+### 耳机
+
+- Pelta / Delta II：`FF00`、64 字节、Report ID `CC`
+  - `CC 12 07`：电量 `r[6]`
+  - `CC 12 08`：充电 `r[5] == 1`
+  - PID：Pelta 2.4G `1B84`、Pelta USB `1B82`、Delta II `1AFA`、Delta II KJP `1D41`
+- Cetra SpeedNova `1AD3`：`r[6]/r[7]/r[8]` 为左耳/右耳/充电盒；当前显示左右耳较小值，尚未拆成三条
+- Strix Go 2.4 `18D6`：Report ID `FF`，请求 `FF 08 00 FD 04 12 F1 03 52 01`；`r[1] == 1B`，电压 `r[12]<<8|r[11]`，充电 `r[9] == 0A`，按电压映射为估算值并显示 `≈`
+
+状态：🧪 本机无 ROG 设备，以上均未实机验证。Pelta 的 USB / 2.4G 双形态尚未合并为一张卡片；Cetra 暂只显示左右耳较小值。
 
 ---
 
 ## MCHOSE
 
-实现：`WirelessHidBatteryService.TryReadMchose`。
+实现：`WirelessHidBatteryService.TryReadMchose` / `TryReadMchoseV3`。
+
+### V2 传统协议
 
 - 接收器 VID/PID：`0x5253` / `0x3837`
-- Feature Report：`0x11`
+- Feature Report：`0x11`，21 字节
 - 命令：`0x06`
 - payload 整段 `^ 0xFF` 取反
 - 逻辑 byte 9：电量
@@ -600,7 +631,18 @@ function 0 返回：
 - 首次空闲回包可能全零，程序会自动重试
 - **G3 系列 `3837:4245` 使用另一套协议，明确排除**
 
-状态：🧪 本机无 MCHOSE 鼠标，未实机验证。
+### V3 新协议（A7 V3 / V7 V3 系列）
+
+- 接收器：`3837:1018`、`1014`、`1016`、`101C`、`101D` 或产品名含 `A7 V3`
+- 通道：`FF01:0001`，64 字节 Report ID `0x4D`
+- 请求：`4D 01 01 00 00 09 00 00 08` + 0 填充
+- 回包：`4D 01`，`r[3]` 为 payload 长度，`r[4..5]` 为 `09 00`；data 从 `r[8]` 开始
+- `data[0..1]` 为 VID `0x3837`；`data[10]` 非零表示鼠标在线，`data[11]` 充电，`data[12]` 电量
+- `r[2] == 1` 时，`r[2..end]` 的 XOR 必须等于 `r[end]`
+- `data[0] == 0xFF` 是忙，30 ms 后重试；回复可能延迟约 1.5 秒
+- 发送 `0x12` 设置查询会留下类似电量帧的旧回包，因此必须校验 `4D 01` 和 `09 00`
+
+状态：✅ 本机 MCHOSE A7 V3 Ultra+（`3837:1018`）实测 100%。V2 传统协议仍未实机验证。
 
 ---
 

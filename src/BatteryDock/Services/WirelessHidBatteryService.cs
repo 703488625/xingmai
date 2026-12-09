@@ -25,8 +25,31 @@ internal sealed class WirelessHidBatteryService
             0x24AE, 0x089D, 0x04F3, 0x362D,
             // Flydigi controllers, HyperX Cloud Flight headsets, and the
             // AULA MINI 60 HE PRO keyboard receiver (Sonix, exact name check).
-            0x37D7, 0x0951, 0x0C45
+            0x37D7, 0x0951, 0x0C45,
+            // Acer OCC202 / KM41-6W combo receiver (standard HID only).
+            0x248A
         };
+    // ASUS ROG families. 0x1ACE is the Omni receiver and is shared by mice,
+    // keyboards and headsets; the usage page and report ID decide the type.
+    private static readonly HashSet<int> RogMouseWirelessPids = new()
+    {
+        0x1ACE, 0x1A72, 0x1A94, 0x1960, 0x1A68,
+        0x1A1A, 0x1979, 0x1949, 0x197F
+    };
+    private static readonly HashSet<int> RogMouseWiredPids = new()
+    {
+        0x1B63, 0x1A70, 0x1A92, 0x195E, 0x1A66,
+        0x1A18, 0x1977, 0x1947, 0x197D
+    };
+    private static readonly HashSet<int> RogKeyboardPids = new()
+    {
+        0x1ACE, 0x1A83, 0x1AD0, 0x1C10, 0x193C, 0x193E
+    };
+    private static readonly HashSet<int> RogHeadsetPids = new()
+    {
+        0x1B84, 0x1B82, 0x1AFA, 0x1D41, 0x1AD3, 0x18D6
+    };
+
     private static readonly int[] RazerTransactionIds = { 0x1F, 0x9F, 0x3F, 0xFF };
     private static int _atkRequestCode;
 
@@ -204,6 +227,9 @@ internal sealed class WirelessHidBatteryService
                            group.ProductId == 0xFEFE &&
                            group.Name.Trim().Equals(
                                "MINI 60 HE PRO Dongle", StringComparison.OrdinalIgnoreCase);
+        // Acer OCC202 / KM41-6W combo: the 2.4G receiver exposes only
+        // standard HID collections and no vendor battery channel.
+        var isAcerOcc202 = group.VendorId == 0x248A && group.ProductId == 0x5B8F;
 
         // 0x04F3 is Elan (internal touchpads share it) and 0x24AE is a whole
         // Rapoo range; only probe the exact models whose protocol is known.
@@ -211,6 +237,7 @@ internal sealed class WirelessHidBatteryService
         if (group.VendorId == 0x089D && !isAulaSc580) return null;
         if (group.VendorId == 0x24AE && !isRapoo) return null;
         if (group.VendorId == 0x0C45 && !isAulaMini60) return null;
+        if (group.VendorId == 0x248A && !isAcerOcc202) return null;
 
         // The G3 family uses a different protocol; do not feed it the L7
         // mouse commands or classify it as a supported mouse.
@@ -229,8 +256,8 @@ internal sealed class WirelessHidBatteryService
         }
         else if (isRog)
         {
-            battery = TryReadRog(group, cancellationToken);
-            if (battery != null) kind = DeviceKind.Mouse;
+            battery = TryReadRogDevice(group, cancellationToken, out var rogKind);
+            if (battery != null) kind = rogKind;
         }
         else if (isMchose)
         {
@@ -239,6 +266,7 @@ internal sealed class WirelessHidBatteryService
                           ? TryReadRealtek(group, cancellationToken)
                           : null);
             if (battery != null) kind = DeviceKind.Mouse;
+            else unavailableReason = "MCHOSE 接收器暂未响应电量查询，动一下鼠标后重试";
         }
         else if (isDualSense)
         {
@@ -281,6 +309,11 @@ internal sealed class WirelessHidBatteryService
             kind = DeviceKind.Keyboard;
             battery = TryReadAulaMini60(group, cancellationToken);
             if (battery == null) unavailableReason = "AULA 键盘暂未响应电量查询，按一下键盘后重试";
+        }
+        else if (isAcerOcc202)
+        {
+            kind = DeviceKind.Mouse;
+            unavailableReason = "Acer OCC202 的 2.4G 接收器不开放电量读取，可切换到蓝牙模式查看";
         }
         else if (isYjxReceiver)
         {
@@ -420,7 +453,12 @@ internal sealed class WirelessHidBatteryService
              displayName.Contains("OMNI", StringComparison.OrdinalIgnoreCase) ||
              displayName.Contains("RECEIVER", StringComparison.OrdinalIgnoreCase)))
         {
-            displayName = "ROG 无线鼠标";
+            displayName = kind switch
+            {
+                DeviceKind.Keyboard => "ROG 键盘",
+                DeviceKind.Headset => "ROG 耳机",
+                _ => "ROG 无线鼠标"
+            };
         }
         else if (isMchose &&
                  (string.IsNullOrWhiteSpace(displayName) ||
@@ -448,6 +486,10 @@ internal sealed class WirelessHidBatteryService
         else if (isAulaMini60)
         {
             displayName = "AULA MINI 60 HE PRO";
+        }
+        else if (isAcerOcc202)
+        {
+            displayName = "Acer OCC202";
         }
         else if (isYjxReceiver &&
                  (string.IsNullOrWhiteSpace(displayName) ||
@@ -654,49 +696,479 @@ internal sealed class WirelessHidBatteryService
     /// The query is retried because a sleeping mouse often ignores the first
     /// request. Everything is strictly validated before accepting a reading.
     /// </summary>
-    private static BatteryProbeResult? TryReadRog(
+    private static BatteryProbeResult? TryReadRogDevice(
+        HidGroup group, CancellationToken cancellationToken, out DeviceKind kind)
+    {
+        kind = DeviceKind.Mouse;
+        var pid = group.ProductId;
+        var isMouse = RogMouseWirelessPids.Contains(pid) || RogMouseWiredPids.Contains(pid);
+        var isKeyboard = RogKeyboardPids.Contains(pid);
+        var isHeadset = RogHeadsetPids.Contains(pid);
+        if (!isMouse && !isKeyboard && !isHeadset) return null;
+
+        // Omni 1ACE is shared; try the mouse channel first, then keyboard,
+        // then headset. Each path filters by usage page and report id, so a
+        // keyboard never receives the 12 07 mouse command.
+        if (isMouse)
+        {
+            var mouse = TryReadRogMouse(group, cancellationToken);
+            if (mouse != null)
+            {
+                kind = DeviceKind.Mouse;
+                return mouse;
+            }
+        }
+
+        if (isKeyboard)
+        {
+            var keyboard = TryReadRogKeyboard(group, cancellationToken);
+            if (keyboard != null)
+            {
+                kind = DeviceKind.Keyboard;
+                return keyboard;
+            }
+        }
+
+        if (isHeadset)
+        {
+            var headset = TryReadRogHeadset(group, cancellationToken);
+            if (headset != null)
+            {
+                kind = DeviceKind.Headset;
+                return headset;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// ROG mice: Omni uses a 64-byte FF01 report with report ID 03; wired and
+    /// direct 2.4G models use a 65-byte report with report ID 00. The request
+    /// is 12 07 and the reply carries the level at byte 5 and the charging
+    /// flag at byte 10. Error frames are 00 FF AA / 03 FF AA and are rejected.
+    /// </summary>
+    private static BatteryProbeResult? TryReadRogMouse(
+        HidGroup group, CancellationToken cancellationToken)
+    {
+        foreach (var device in group.Devices.Where(device =>
+                     GetUsagePage(device) == 0xFF01 &&
+                     SafeReportLength(device, Reports.Input) >= 64 &&
+                     SafeReportLength(device, Reports.Output) >= 64))
+        {
+            var length = SafeReportLength(device, Reports.Output) >= 65 ? 65 : 64;
+            if (SafeReportLength(device, Reports.Input) < length) continue;
+            var reportId = length >= 65 ? (byte)0x00 : (byte)0x03;
+            using var hid = new HidNativeDevice(device.DevicePath);
+
+            for (var attempt = 0; attempt < 3; attempt++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var response = RogQuery(
+                    hid, length, reportId, 0x12, 0x07, cancellationToken,
+                    attempt == 0 ? TimeSpan.FromMilliseconds(600) : TimeSpan.FromMilliseconds(250));
+                if (response == null)
+                {
+                    Thread.Sleep(200);
+                    continue;
+                }
+
+                if (!TryParseRogMouse(response, length, out var percent, out var charging))
+                {
+                    continue;
+                }
+
+                var full = charging && percent >= 100;
+                Logger.Info($"2.4G：ROG {group.Name} = {percent}%" +
+                            $"{(full ? "（已充满）" : charging ? "（充电中）" : string.Empty)}");
+                return new BatteryProbeResult(
+                    percent,
+                    charging,
+                    full,
+                    RogMouseWiredPids.Contains(group.ProductId)
+                        ? DeviceTransport.Usb
+                        : DeviceTransport.Wireless24G,
+                    $"rog:mouse:{group.ProductId:X4}",
+                    "ROG 无线鼠标");
+            }
+        }
+
+        return null;
+    }
+
+    private static bool TryParseRogMouse(
+        byte[]? response, int length, out int percent, out bool charging)
+    {
+        percent = 0;
+        charging = false;
+        if (response == null || response.Length < 11) return false;
+
+        var reportId = length >= 65 ? (byte)0x00 : (byte)0x03;
+        if (response[0] != reportId || response[1] != 0x12 || response[2] != 0x07)
+        {
+            return false;
+        }
+
+        // 00/03 FF AA is the documented "not ready" error frame.
+        if (response[1] == 0xFF && response[2] == 0xAA) return false;
+
+        var rawPercent = response[5];
+        var chargingFlag = response[10];
+        if (rawPercent > 100 || chargingFlag > 1) return false;
+
+        percent = rawPercent;
+        charging = chargingFlag == 1;
+        return true;
+    }
+
+    /// <summary>
+    /// ROG keyboards use 12 01 (not the mouse's 12 07): Azoth reports the
+    /// percentage at byte 6, while Falchion reports 0-10 bars at byte 6 and
+    /// the real percentage at byte 11. Charging is byte 9. A silent device
+    /// gets the 12 00 readiness query once before 12 01 is retried.
+    /// </summary>
+    private static BatteryProbeResult? TryReadRogKeyboard(
+        HidGroup group, CancellationToken cancellationToken)
+    {
+        // The Omni pairing page lists the attached keyboard's PID; use it to
+        // tell Azoth (byte 6) from Falchion (byte 11) when both share 1ACE.
+        var omniFalchion = group.ProductId == 0x1ACE
+            ? DetectRogOmniFalchion(group, cancellationToken)
+            : (bool?)null;
+
+        foreach (var device in group.Devices.Where(device =>
+                     GetUsagePage(device) == 0xFF00 &&
+                     SafeReportLength(device, Reports.Input) >= 64 &&
+                     SafeReportLength(device, Reports.Output) >= 64))
+        {
+            var length = SafeReportLength(device, Reports.Output) >= 65 ? 65 : 64;
+            if (SafeReportLength(device, Reports.Input) < length) continue;
+            var reportId = length >= 65 ? (byte)0x00 : (byte)0x02;
+            using var hid = new HidNativeDevice(device.DevicePath);
+
+            for (var attempt = 0; attempt < 3; attempt++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var response = RogQuery(
+                    hid, length, reportId, 0x12, 0x01, cancellationToken,
+                    attempt == 0 ? TimeSpan.FromMilliseconds(600) : TimeSpan.FromMilliseconds(250));
+                if (response == null)
+                {
+                    // Some keyboards need the 12 00 readiness page first.
+                    RogQuery(
+                        hid, length, reportId, 0x12, 0x00, cancellationToken,
+                        TimeSpan.FromMilliseconds(250));
+                    response = RogQuery(
+                        hid, length, reportId, 0x12, 0x01, cancellationToken,
+                        TimeSpan.FromMilliseconds(400));
+                }
+
+                if (response == null) continue;
+                if (!TryParseRogKeyboard(response, group.ProductId, omniFalchion, out var percent, out var charging))
+                {
+                    continue;
+                }
+
+                var full = charging && percent >= 100;
+                Logger.Info($"2.4G：ROG 键盘 {group.Name} = {percent}%" +
+                            $"{(full ? "（已充满）" : charging ? "（充电中）" : string.Empty)}");
+                return new BatteryProbeResult(
+                    percent,
+                    charging,
+                    full,
+                    group.ProductId is 0x1A83 or 0x1C10 or 0x193C
+                        ? DeviceTransport.Usb
+                        : DeviceTransport.Wireless24G,
+                    $"rog:kbd:{group.ProductId:X4}",
+                    "ROG 键盘");
+            }
+        }
+
+        return null;
+    }
+
+    private static bool TryParseRogKeyboard(
+        byte[]? response, int productId, bool? omniFalchion, out int percent, out bool charging)
+    {
+        percent = 0;
+        charging = false;
+        if (response == null || response.Length < 12) return false;
+        if (response[1] != 0x12 || response[2] != 0x01) return false;
+
+        var charge = response[9];
+        if (charge > 1) return false;
+
+        // Direct Falchion PIDs always use byte 11. An Omni keyboard is
+        // distinguished by byte 6 being a 0-10 bar value while byte 11 holds
+        // a plausible percentage.
+        var falchion = productId is 0x193C or 0x193E;
+        if (omniFalchion.HasValue)
+        {
+            falchion = omniFalchion.Value;
+        }
+        else if (!falchion && productId == 0x1ACE)
+        {
+            falchion = response[6] <= 10 && response[11] >= 1 && response[11] <= 100;
+        }
+
+        var level = falchion ? response[11] : response[6];
+        if (level > 100) return false;
+
+        percent = level;
+        charging = charge == 1;
+        return true;
+    }
+
+    /// <summary>
+    /// ROG headsets: Pelta / Delta II and Cetra use CC 12 07 on an FF00
+    /// 64-byte report. Pelta/Delta put the level at byte 6; Cetra puts left,
+    /// right and case levels at bytes 6, 7 and 8 (min of the earbuds is
+    /// shown). Charging is CC 12 08 byte 5. Strix Go 2.4 is a different
+    /// report-ID FF voltage protocol and is handled separately.
+    /// </summary>
+    private static BatteryProbeResult? TryReadRogHeadset(
+        HidGroup group, CancellationToken cancellationToken)
+    {
+        if (group.ProductId == 0x18D6)
+        {
+            return TryReadRogStrixGo(group, cancellationToken);
+        }
+
+        var name = group.ProductId switch
+        {
+            0x1AD3 => "ROG Cetra SpeedNova",
+            0x1AFA or 0x1D41 => "ROG Delta II",
+            _ => "ROG Pelta"
+        };
+        var cetra = group.ProductId == 0x1AD3;
+
+        foreach (var device in group.Devices.Where(device =>
+                     GetUsagePage(device) == 0xFF00 &&
+                     SafeReportLength(device, Reports.Input) >= 64 &&
+                     SafeReportLength(device, Reports.Output) >= 64))
+        {
+            var length = 64;
+            using var hid = new HidNativeDevice(device.DevicePath);
+            var response = RogQuery(
+                hid, length, 0xCC, 0x12, 0x07, cancellationToken,
+                TimeSpan.FromMilliseconds(600));
+            if (response == null || !TryParseRogHeadsetLevel(response, cetra, out var percent))
+            {
+                continue;
+            }
+
+            var chargeResponse = RogQuery(
+                hid, length, 0xCC, 0x12, 0x08, cancellationToken,
+                TimeSpan.FromMilliseconds(300));
+            var charging = false;
+            if (chargeResponse is { Length: >= 6 } &&
+                chargeResponse[0] == 0xCC &&
+                chargeResponse[1] == 0x12 &&
+                chargeResponse[2] == 0x08)
+            {
+                charging = cetra
+                    ? (chargeResponse[5] & 0x03) != 0
+                    : chargeResponse[5] == 1;
+            }
+
+            var full = charging && percent >= 100;
+            Logger.Info($"2.4G：{name} {group.Name} = {percent}%" +
+                        $"{(full ? "（已充满）" : charging ? "（充电中）" : string.Empty)}");
+            return new BatteryProbeResult(
+                percent,
+                charging,
+                full,
+                DeviceTransport.Wireless24G,
+                $"rog:hs:{group.ProductId:X4}",
+                name);
+        }
+
+        return null;
+    }
+
+    private static bool TryParseRogHeadsetLevel(
+        byte[]? response, bool cetra, out int percent)
+    {
+        percent = 0;
+        if (response == null || response.Length < 9) return false;
+        if (response[0] != 0xCC || response[1] != 0x12 || response[2] != 0x07)
+        {
+            return false;
+        }
+
+        if (cetra)
+        {
+            var left = response[6];
+            var right = response[7];
+            if (left > 100 || right > 100) return false;
+            var level = Math.Min(left, right);
+            if (level < 1) return false;
+            percent = level;
+            return true;
+        }
+
+        var value = response[6];
+        if (value > 100) return false;
+        percent = value;
+        return true;
+    }
+
+    /// <summary>
+    /// Strix Go 2.4 uses report ID FF and a voltage reply, not CC 12 07.
+    /// r[1] must be 0x1B; millivolts are little-endian at r[11..12]; charging
+    /// is r[9] == 0x0A. The percentage is a voltage estimate and is shown
+    /// with the app's ≈ marker.
+    /// </summary>
+    private static BatteryProbeResult? TryReadRogStrixGo(
         HidGroup group, CancellationToken cancellationToken)
     {
         foreach (var device in group.Devices.Where(device =>
                      SafeReportLength(device, Reports.Input) >= 64 &&
                      SafeReportLength(device, Reports.Output) >= 64))
         {
-            var length = SafeReportLength(device, Reports.Output) >= 65 ? 65 : 64;
-            if (SafeReportLength(device, Reports.Input) < length) continue;
-
+            var length = 64;
             using var hid = new HidNativeDevice(device.DevicePath);
-            for (var attempt = 0; attempt < 3; attempt++)
+            for (var attempt = 0; attempt < 2; attempt++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 DrainInput(hid, length, cancellationToken);
-
                 var request = new byte[length];
-                request[0] = length >= 65 ? (byte)0x00 : (byte)0x03;
-                request[1] = 0x12;
-                request[2] = 0x07;
-                if (!hid.WriteAsync(request, cancellationToken).GetAwaiter().GetResult()) break;
+                request[0] = 0xFF;
+                byte[] payload = { 0x08, 0x00, 0xFD, 0x04, 0x12, 0xF1, 0x03, 0x52, 0x01 };
+                Array.Copy(payload, 0, request, 1, payload.Length);
+                if (!hid.WriteAsync(request, cancellationToken).GetAwaiter().GetResult())
+                {
+                    break;
+                }
 
                 var timeout = attempt == 0
                     ? TimeSpan.FromMilliseconds(600)
-                    : TimeSpan.FromMilliseconds(250);
+                    : TimeSpan.FromMilliseconds(300);
                 for (var readAttempt = 0; readAttempt < 4; readAttempt++)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
                     var response = hid.ReadAsync(length, timeout, cancellationToken)
                         .GetAwaiter().GetResult();
-                    if (!TryParseRogBattery(response, length, out var percent, out var charging))
+                    if (response == null || response.Length < 13 || response[1] != 0x1B)
                     {
                         continue;
                     }
 
+                    var millivolts = (response[12] << 8) | response[11];
+                    var percent = millivolts switch
+                    {
+                        >= 4100 => 100,
+                        >= 3800 => 75,
+                        >= 3700 => 50,
+                        >= 3500 => 25,
+                        _ => 10
+                    };
+                    var charging = response[9] == 0x0A;
                     var full = charging && percent >= 100;
-                    Logger.Info($"2.4G：ROG {group.Name} = {percent}%" +
-                                $"{(full ? "（已充满）" : charging ? "（充电中）" : string.Empty)}");
-                    return new BatteryProbeResult(percent, charging, full);
+                    Logger.Info($"2.4G：ROG Strix Go 2.4 = {percent}%（{millivolts} mV 估算）");
+                    return new BatteryProbeResult(
+                        percent,
+                        charging,
+                        full,
+                        DeviceTransport.Wireless24G,
+                        $"rog:hs:{group.ProductId:X4}",
+                        "ROG Strix Go 2.4",
+                        Estimated: true);
                 }
 
-                Thread.Sleep(250);
+                Thread.Sleep(200);
             }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Reads the Omni pairing page (FF02:0001, report ID 01, 01 A0 00) and
+    /// returns whether the attached keyboard is a Falchion. The page stores
+    /// little-endian PIDs from offset 5, four bytes apart. Null means the
+    /// page did not answer, so the caller falls back to the byte heuristic.
+    /// </summary>
+    private static bool? DetectRogOmniFalchion(
+        HidGroup group, CancellationToken cancellationToken)
+    {
+        HashSet<int>? pids = null;
+        foreach (var device in group.Devices.Where(device =>
+                     GetUsagePage(device) == 0xFF02 &&
+                     GetUsageId(device) == 0x0001 &&
+                     SafeReportLength(device, Reports.Input) >= 64 &&
+                     SafeReportLength(device, Reports.Output) >= 64))
+        {
+            using var hid = new HidNativeDevice(device.DevicePath);
+            DrainInput(hid, 64, cancellationToken);
+            var request = new byte[64];
+            request[0] = 0x01;
+            request[1] = 0xA0;
+            request[2] = 0x00;
+            if (!hid.WriteAsync(request, cancellationToken).GetAwaiter().GetResult())
+            {
+                continue;
+            }
+
+            var response = hid.ReadAsync(
+                    64, TimeSpan.FromMilliseconds(600), cancellationToken)
+                .GetAwaiter().GetResult();
+            if (response == null || response.Length < 7 ||
+                response[0] != 0x01 || response[1] != 0xA0)
+            {
+                continue;
+            }
+
+            pids ??= new HashSet<int>();
+            for (var index = 5; index + 1 < response.Length; index += 4)
+            {
+                var pid = response[index] | (response[index + 1] << 8);
+                if (pid != 0) pids.Add(pid);
+            }
+        }
+
+        if (pids == null) return null;
+        if (pids.Contains(0x193C) || pids.Contains(0x193E)) return true;
+        if (pids.Contains(0x1A85)) return false;
+        return null;
+    }
+
+    /// <summary>
+    /// Sends a ROG two-byte command and returns the first frame that echoes
+    /// the report ID and command bytes. A fresh drain prevents a stale
+    /// settings reply from being read as a battery reply.
+    /// </summary>
+    private static byte[]? RogQuery(
+        HidNativeDevice hid,
+        int length,
+        byte reportId,
+        byte command,
+        byte subCommand,
+        CancellationToken cancellationToken,
+        TimeSpan timeout)
+    {
+        DrainInput(hid, length, cancellationToken);
+        var request = new byte[length];
+        request[0] = reportId;
+        request[1] = command;
+        request[2] = subCommand;
+        if (!hid.WriteAsync(request, cancellationToken).GetAwaiter().GetResult())
+        {
+            return null;
+        }
+
+        for (var readAttempt = 0; readAttempt < 4; readAttempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var response = hid.ReadAsync(length, timeout, cancellationToken)
+                .GetAwaiter().GetResult();
+            if (response == null || response.Length < 3) continue;
+            if (response[0] != reportId ||
+                response[1] != command ||
+                response[2] != subCommand)
+            {
+                continue;
+            }
+            return response;
         }
 
         return null;
@@ -712,28 +1184,6 @@ internal sealed class WirelessHidBatteryService
                 .GetAwaiter().GetResult();
             if (stale == null) break;
         }
-    }
-
-    private static bool TryParseRogBattery(
-        byte[]? response, int length, out int percent, out bool charging)
-    {
-        percent = 0;
-        charging = false;
-        if (response == null || response.Length < 11) return false;
-
-        var reportId = length >= 65 ? (byte)0x00 : (byte)0x03;
-        if (response[0] != reportId || response[1] != 0x12 || response[2] != 0x07)
-        {
-            return false;
-        }
-
-        var rawPercent = response[5];
-        var chargingFlag = response[10];
-        if (rawPercent > 100 || chargingFlag > 1) return false;
-
-        percent = rawPercent;
-        charging = chargingFlag == 1;
-        return true;
     }
 
     /// <summary>
@@ -2116,9 +2566,135 @@ internal sealed class WirelessHidBatteryService
     /// The first reply after idle may be all zero, so retry; the G3 family is
     /// intentionally excluded because it speaks a different protocol.
     /// </summary>
+    /// <summary>
+    /// MCHOSE A7 V3 / V7 V3 family: FF01:0001, 64-byte report ID 0x4D.
+    /// Request 4D 01 01 00 00 09 00 00 08 reads device info 0x0900. The reply
+    /// echoes 4D 01, carries the VID 0x3837 in data[0..1], connection flag in
+    /// data[10], charging in data[11] and the percentage in data[12]. Flags=1
+    /// adds an XOR checksum over bytes 2..end. Replies can be deferred by up
+    /// to ~1.5 s, and 0xFF in data[0] is a busy retry.
+    /// </summary>
+    private static BatteryProbeResult? TryReadMchoseV3(
+        HidGroup group, CancellationToken cancellationToken)
+    {
+        foreach (var device in group.Devices.Where(device =>
+                     GetUsagePage(device) == 0xFF01 &&
+                     GetUsageId(device) == 0x0001 &&
+                     SafeReportLength(device, Reports.Input) >= 64 &&
+                     SafeReportLength(device, Reports.Output) >= 64))
+        {
+            using var hid = new HidNativeDevice(device.DevicePath);
+            for (var attempt = 0; attempt < 3; attempt++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                DrainInput(hid, 64, cancellationToken);
+
+                var request = new byte[64];
+                request[0] = 0x4D;
+                request[1] = 0x01;
+                request[2] = 0x01;
+                request[4] = 0x00;
+                request[5] = 0x09;
+                request[8] = 0x08; // XOR of bytes 2..7
+                if (!hid.WriteAsync(request, cancellationToken).GetAwaiter().GetResult())
+                {
+                    Logger.Info("MCHOSE V3 写入失败");
+                    break;
+                }
+
+                var deadline = DateTime.UtcNow.AddMilliseconds(1600);
+                while (DateTime.UtcNow < deadline)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var response = hid.ReadAsync(
+                            64, TimeSpan.FromMilliseconds(250), cancellationToken)
+                        .GetAwaiter().GetResult();
+                    if (response == null) continue;
+
+                    if (response.Length >= 9 &&
+                        response[0] == 0x4D && response[1] == 0x01 &&
+                        response[4] == 0x09 && response[5] == 0x00 &&
+                        response[8] == 0xFF)
+                    {
+                        Thread.Sleep(30);
+                        continue;
+                    }
+
+                    if (!TryParseMchoseV3(response, out var percent, out var charging))
+                    {
+                        continue;
+                    }
+
+                    var full = charging && percent >= 100;
+                    var displayName = string.IsNullOrWhiteSpace(group.Name)
+                        ? "MCHOSE 无线鼠标"
+                        : group.Name.Trim();
+                    Logger.Info($"2.4G：MCHOSE V3 {displayName} = {percent}%" +
+                                $"{(full ? "（已充满）" : charging ? "（充电中）" : string.Empty)}");
+                    return new BatteryProbeResult(
+                        percent,
+                        charging,
+                        full,
+                        DeviceTransport.Wireless24G,
+                        $"mchose:v3:{group.ProductId:X4}",
+                        displayName);
+                }
+
+                Thread.Sleep(100);
+            }
+        }
+
+        return null;
+    }
+
+    private static bool TryParseMchoseV3(
+        byte[]? response, out int percent, out bool charging)
+    {
+        percent = 0;
+        charging = false;
+        if (response == null || response.Length < 25) return false;
+        if (response[0] != 0x4D || response[1] != 0x01) return false;
+        if (response[2] is not (0 or 1)) return false;
+        if ((response[4] | (response[5] << 8)) != 0x0900) return false;
+
+        var size = response[3];
+        var end = 8 + size;
+        if (size < 14 || end + (response[2] == 1 ? 1 : 0) > response.Length)
+        {
+            return false;
+        }
+
+        if (response[2] == 1)
+        {
+            var checksum = 0;
+            for (var index = 2; index < end; index++)
+            {
+                checksum ^= response[index];
+            }
+            if (response[end] != checksum) return false;
+        }
+
+        if (response[8] == 0xFF) return false; // busy
+        if ((response[8] | (response[9] << 8)) != 0x3837) return false;
+        if (response[18] == 0) return false; // mouse not connected
+        if (response[20] > 100) return false;
+
+        percent = response[20];
+        charging = response[19] != 0;
+        return true;
+    }
+
     private static BatteryProbeResult? TryReadMchose(
         HidGroup group, CancellationToken cancellationToken)
     {
+        // A7 V3 / V7 V3 family uses the newer 0x4D / 0x0900 read-only
+        // protocol, not the older inverted 0x11 / 0x06 feature reply.
+        if (group.ProductId is 0x1018 or 0x1014 or 0x1016 or 0x101C or 0x101D ||
+            group.Name.Contains("A7 V3", StringComparison.OrdinalIgnoreCase))
+        {
+            return TryReadMchoseV3(group, cancellationToken);
+        }
+
         foreach (var device in group.Devices.Where(device =>
                      SafeReportLength(device, Reports.Feature) >= 21))
         {

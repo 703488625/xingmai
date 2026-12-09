@@ -7,6 +7,34 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-09
+
+### Added
+
+- MCHOSE A7 V3 / V7 V3 family (`3837:1018`, `1014`, `1016`, `101C`,
+  `101D`) uses the newer 64-byte Report ID `0x4D` / command `0x0900`
+  protocol on `FF01:0001`: level at data byte 12, charging at data byte 11,
+  connection flag at data byte 10, with XOR checksum and a 1.5-second
+  deferred-reply window. Hardware-verified at 100% on an A7 V3 Ultra+.
+- ASUS ROG devices:
+  - mice: Omni `1ACE` and the documented wired / 2.4G PIDs, `12 07`,
+    level at `r[5]`, charging at `r[10]`, `FF AA` error rejection
+  - keyboards: Azoth and Azoth 96 HE (`12 01`, `r[6]`), Falchion (`r[11]`),
+    with `12 00` readiness retry and Omni pairing-PID detection
+  - headsets: Pelta / Delta II and Cetra (`CC 12 07`/`CC 12 08`), plus the
+    Strix Go 2.4 `FF` voltage protocol as an estimate
+- Acer OCC202 / KM41-6W combo receiver (`248A:5B8F`, XCTECH
+  `Wireless Receiver`) is now recognized and shown with an explicit
+  "2.4G receiver does not expose battery" reason instead of being omitted.
+  This receiver only exposes standard HID collections; use Bluetooth mode
+  if the mouse's BLE firmware provides a Battery Service.
+
+### Notes
+
+- The ROG protocols are implemented from the public FerrisPulse / G-Helper
+  facts and are not hardware-verified here. Cetra currently shows the lower
+  earbud value only; Pelta USB and 2.4G are not merged into one card yet.
+
 ## [1.1.9] - 2026-12-06
 
 ### Added
@@ -304,6 +332,7 @@ First public release.
   implemented with layered translucency, ambient gradients, and highlights.
 - The executable is unsigned, so Windows SmartScreen may warn on first launch.
 
+[1.2.0]: https://github.com/703488625/xingmai/releases/tag/v1.2.0
 [1.1.9]: https://github.com/703488625/xingmai/releases/tag/v1.1.9
 [1.1.8]: https://github.com/703488625/xingmai/releases/tag/v1.1.8
 [1.1.7]: https://github.com/703488625/xingmai/releases/tag/v1.1.7
